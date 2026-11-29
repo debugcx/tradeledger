@@ -226,13 +226,21 @@ async function usdmWindowTrades(creds, from, to) {
 }
 
 /**
- * USDM 合约名只由大写字母和数字组成（BTCUSDT/ETHUSDC）；币本位合约名一定带
- * 下划线（BTCUSD_PERP/BTCUSD_261225）。统一账户下 /fapi/v1/userTrades 不带
- * symbol 时会把币本位成交一起返回，必须按此剔除，否则会被当成 U 本位成交
- * （数量单位是张而不是币、手续费口径也不同）。
+ * 判断是否为 U 本位（fapi）合约名。
+ *
+ * - USDM 永续：纯大写字母数字（BTCUSDT/ETHUSDC/1000SHIBUSDT）；
+ * - USDM 季度交割：`BTCUSDT_250926`（下划线 + 6 位日期）；
+ * - 币本位：`<币对>_<合约>`，且币对以 USD 结尾（BTCUSD_PERP / BTCUSD_250626）。
+ *
+ * 统一账户下 /fapi/v1/userTrades 不带 symbol 会把币本位成交一起返回，必须剔除，
+ * 否则会被当成 U 本位成交（数量单位是张而不是币、手续费口径也不同）。
+ * 注意不能简单按「带下划线」排除：那会误杀 U 本位交割合约。
  */
 function isUsdmSymbol(raw) {
-  return /^[A-Z0-9]+$/.test(String(raw || ''));
+  const s = String(raw || '').toUpperCase();
+  if (!/^[A-Z0-9]+(_\d{6})?$/.test(s)) return false;
+  const base = s.replace(/_\d{6}$/, '');
+  return /(USDT|USDC|BUSD|FDUSD)$/.test(base);
 }
 
 /** U 本位批量：按 7 天窗口往回翻，命中 1000 笔上限的窗口改为逐标的拉取。 */
@@ -261,14 +269,16 @@ async function usdmTradesBatch({ creds, fromMs, toMs, cap, maxWindows }) {
 /**
  * 币本位批量：/dapi/v1/userTrades 必须指定 symbol，先用同窗口的 COMMISSION
  * 账单找出有成交的合约，再逐个合约拉成交；返回的成交统一折算成 USD 口径。
+ * 超 cap 时保留最新成交、游标指向保留部分最早一笔之前（与 U 本位同语义），
+ * 被截掉的更老成交下一批会重新拉到。
  */
 async function coinmTradesBatch({ creds, fromMs, toMs, cap, maxWindows }) {
+  if (cap <= 0) return { fills: [], nextCursor: null, windowsUsed: 0 };
   const windows = windowsDescending(fromMs, toMs, WINDOW_MS);
-  const fills = [];
+  const rawRows = [];
   let nextCursor = null;
   let used = 0;
   const contracts = await loadCoinmContracts().catch(() => new Map());
-  outer:
   for (const w of windows) {
     if (used >= maxWindows) { nextCursor = String(w.to); break; }
     used++;
@@ -279,7 +289,7 @@ async function coinmTradesBatch({ creds, fromMs, toMs, cap, maxWindows }) {
       limit: '1000',
     });
     const income = await call(`/dapi/v1/income?${q}`, creds, { baseUrl: BASE_DAPI });
-    // dapi 的合约名一定带下划线；纯字母数字是 U 本位（统一账户可能混入），不要
+    // 只留币本位合约名（带下划线且币对以 USD 结尾）；纯字母数字是 U 本位（统一账户可能混入）
     const symbols = [...new Set((Array.isArray(income) ? income : [])
       .map((r) => r.symbol)
       .filter((s) => s && !isUsdmSymbol(s)))];
@@ -291,15 +301,16 @@ async function coinmTradesBatch({ creds, fromMs, toMs, cap, maxWindows }) {
         limit: '1000',
       });
       const rows = await call(`/dapi/v1/userTrades?${q2}`, creds, { baseUrl: BASE_DAPI });
-      for (const row of rows || []) fills.push(coinmToFill(row, contracts.get(symbol) || 100));
-      if (fills.length >= cap) {
-        const oldest = Math.min(...fills.map((f) => f.time));
-        nextCursor = String(oldest - 1);
-        break outer;
-      }
+      for (const row of rows || []) rawRows.push(row);
     }
+    if (rawRows.length >= cap) break;
   }
-  return { fills: fills.slice(0, cap), nextCursor, windowsUsed: used };
+  rawRows.sort((a, b) => Number(b.time || 0) - Number(a.time || 0));
+  const kept = rawRows.slice(0, cap).map((row) => coinmToFill(row, contracts.get(row.symbol) || 100));
+  if (rawRows.length > cap) {
+    nextCursor = String(Math.min(...kept.map((f) => f.time)) - 1);
+  }
+  return { fills: kept, nextCursor, windowsUsed: used };
 }
 
 /** 币本位标记价（把以币计价的资金费折算成 USD），30 分钟内复用。 */
