@@ -1015,6 +1015,78 @@ export function pruneTradesNotIn(accountId, exchange, symbol, keepIds, { source 
 }
 
 /**
+ * 删除指定 external_id 的 API 回合（用于 OKX 部分平仓的早产行）：
+ * 仓位还没全平就被当成了「已平仓」入库，等全部平仓（type=2）后
+ * upsert 会以同一个 external_id 写入最终状态。
+ * 删除前把带复盘/标签的行归档进交易对档案，避免内容丢失。
+ */
+export function deleteTradesByExternalIds(accountId, externalIds) {
+  const ids = [...new Set((externalIds || []).map((v) => String(v || '').trim()).filter(Boolean))];
+  if (!ids.length) return 0;
+  const placeholders = ids.map(() => '?').join(',');
+  const dead = all(
+    `SELECT id, external_id, symbol, side, pnl, close_time, note FROM trades
+     WHERE account_id = ? AND source = 'api' AND external_id IN (${placeholders})`,
+    Number(accountId), ...ids,
+  );
+  if (!dead.length) return 0;
+  const tagRows = all(
+    `SELECT tt.trade_id, t.name FROM trade_tags tt JOIN tags t ON t.id = tt.tag_id
+     WHERE tt.trade_id IN (${dead.map(() => '?').join(',')})`,
+    ...dead.map((r) => r.id),
+  );
+  const tagsByTrade = new Map();
+  for (const t of tagRows) {
+    if (!tagsByTrade.has(t.trade_id)) tagsByTrade.set(t.trade_id, []);
+    tagsByTrade.get(t.trade_id).push(t.name);
+  }
+  const withNotes = dead
+    .map((r) => ({ ...r, tags: tagsByTrade.get(r.id) || [] }))
+    .filter((r) => (r.note && String(r.note).trim()) || r.tags.length);
+  salvageTradeNotesIntoArchive(accountId, withNotes);
+  return tx((db) => {
+    const release = db.prepare('UPDATE funding_events SET trade_id = NULL WHERE trade_id = ?');
+    const del = db.prepare('DELETE FROM trades WHERE id = ?');
+    let n = 0;
+    for (const r of dead) {
+      release.run(r.id);
+      n += Number(del.run(r.id).changes) || 0;
+    }
+    return n;
+  });
+}
+
+/** 删除回合前把复盘原文与标签归档到对应交易对档案（保留用户内容） */
+function salvageTradeNotesIntoArchive(accountId, rows) {
+  if (!rows.length) return;
+  const bySymbol = new Map();
+  for (const r of rows) bySymbol.set(r.symbol, [...(bySymbol.get(r.symbol) || []), r]);
+  for (const [symbol, list] of bySymbol) {
+    const lines = list.map((r) => {
+      const day = String(r.close_time || '').slice(0, 10);
+      const pnl = Number(r.pnl) || 0;
+      const sideLabel = r.side === 'short' ? '做空' : '做多';
+      const tags = r.tags.length ? `（标签：${r.tags.join('、')}）` : '';
+      const body = String(r.note || '').trim().slice(0, 500);
+      return `- **${day} ${sideLabel} ${pnl >= 0 ? '+' : '-'}${Math.abs(pnl).toFixed(2)}**${tags}：${body || '（无正文）'}`;
+    });
+    const block = `\n\n### 迁移的部分平仓复盘\n\n> 以下复盘写于仓位部分平仓时（当时仓位尚未全部平仓）；全部平仓后会生成完整回合，原文搬到这里。\n\n${lines.join('\n')}\n`;
+    const existing = getNoteByCategory('symbol', symbol);
+    if (existing) {
+      run('UPDATE notes SET content = ?, updated_at = ? WHERE id = ?',
+        `${String(existing.content || '')}${block}`, nowIso(), existing.id);
+    } else {
+      saveNote({
+        title: `${symbol} 交易对档案`,
+        content: block.trim(),
+        category: 'symbol',
+        subject: symbol,
+      });
+    }
+  }
+}
+
+/**
  * CSV 重建通道（source='csv'、指定 external_id 前缀）下某 symbol 的现存回合。
  * source 传 null 时不限来源（跨通道去重时回合可能落在 api 行上）。
  */

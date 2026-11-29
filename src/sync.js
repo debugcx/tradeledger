@@ -161,6 +161,7 @@ async function runSync(accountId, { limit = config.syncBatchLimit, registry = nu
     let imported = { inserted: 0, updated: 0, skipped: 0 };
     let fillsInserted = 0;
     let prunedPhantoms = 0;
+    let partialPruned = 0;
     if (adapter.returnsFills && Array.isArray(result.fills)) {
       // 客户端配对交易所：先持久化原始成交；某个 symbol 的成交覆盖足够
       // （最早成交不晚于库里最早开仓）时按全量重算回合（幂等 upsert）并清理
@@ -205,6 +206,11 @@ async function runSync(accountId, { limit = config.syncBatchLimit, registry = nu
     } else {
       // upsert：OKX 部分平仓会原地更新仓位历史行，重新拉到同 ID 时回写最终状态
       imported = store.importTrades(trades, accountId, { upsert: true });
+      // OKX 部分平仓行（type=1）不再入库；此前误入库的早产行在这里删除，
+      // 等全部平仓（type=2）后 upsert 会以同一个 external_id 写入最终状态
+      if (Array.isArray(result?.partialExternalIds) && result.partialExternalIds.length) {
+        partialPruned = store.deleteTradesByExternalIds(accountId, result.partialExternalIds);
+      }
     }
 
     // 资金费：按本批交易覆盖的时间范围单独拉取，再回填到对应交易。
@@ -330,6 +336,7 @@ async function runSync(accountId, { limit = config.syncBatchLimit, registry = nu
       + (spotInserted ? `, spot ${spotInserted}` : '')
       + (spotFillsInserted ? `, spot fills ${spotFillsInserted}` : '')
       + (spotPruned ? `, spot pruned ${spotPruned}` : '')
+      + (partialPruned ? `, partial pruned ${partialPruned}` : '')
         + (warnings.length ? `, warn: ${warnings[0]}` : ''),
     });
     store.finishSyncRun(runId, {

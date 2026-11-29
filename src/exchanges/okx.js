@@ -83,7 +83,13 @@ export function nextCursorOf(rows, pageSize) {
   return t > 0 ? String(t + 1) : null;
 }
 
-export function toTrade(row) {  const openMs = Number(row.openTime || row.cTime || 0);
+export function toTrade(row) {
+  // 部分平仓（type=1）：仓位还在，OKX 会原地更新同一行直到全部平仓。
+  // 提前入库会被当成「已完全平仓」并显示持仓时长（QQQ 案例：1.2 张只平了 0.6
+  // 就显示完整回合）；跳过，等全部平仓（type=2/3/4）后再入库。
+  const closeType = Number(row.type);
+  if (Number.isFinite(closeType) && closeType === 1) return null;
+  const openMs = Number(row.openTime || row.cTime || 0);
   const closeMs = Number(row.closeTime || row.uTime || openMs);
   if (!openMs || !closeMs) return null;
   const entry = num(row.openAvgPx);
@@ -170,9 +176,22 @@ export const okx = {
       const t = msOf(row.uTime) || msOf(row.closeTime) || msOf(row.openTime);
       return !t || t >= fromMs;
     });
-    const trades = rows.map(toTrade).filter(Boolean);
+    // 部分平仓行不入库；返回它们的身份，让同步侧清掉此前误入库的早产行
+    const partialExternalIds = [];
+    const trades = [];
+    for (const row of rows) {
+      const trade = toTrade(row);
+      if (trade) {
+        trades.push(trade);
+        continue;
+      }
+      if (Number(row.type) === 1) {
+        const openMs = Number(row.openTime || row.cTime || 0);
+        if (row.posId && openMs) partialExternalIds.push(`okx:${row.posId}:${openMs}`);
+      }
+    }
     const nextCursor = nextCursorOf(rows, pageSize);
-    return { trades, nextCursor };
+    return { trades, nextCursor, partialExternalIds };
   },
 
   async fetchFunding() {
